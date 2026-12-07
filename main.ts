@@ -11,6 +11,22 @@
 //   Many phase-1 solutions are enumerated; for each, phase 2 is tried only
 //   when it can still beat the best total found so far, so the search keeps
 //   improving the answer instead of stopping at the first solution.
+//
+// Improvements over the first version (practice 636,474 -> 705,768):
+//   - Combined pruning tables: (slice,twist) and (slice,flip) for phase 1,
+//     (corner perm,slice perm) and (UD-edge perm,slice perm) for phase 2.
+//     Each pair is an exact BFS distance for that coordinate pair, so the
+//     heuristic is far stronger than the separate single-coordinate tables.
+//   - Six independent draws per cube: the three coordinate axes (U/D, R/L,
+//     F/B as the special axis, via whole-cube rotations) crossed with the
+//     cube and its inverse (same optimal length, different search landscape).
+//     The best total across the six draws is kept; a draw only needs to beat
+//     the incumbent, so later draws are pruned hard.
+//   - Phase-1 enumeration capped at depth 12 with at most 3000 candidates:
+//     depth 13 adds almost nothing (its candidates are consumed by the cap),
+//     and 3000 keeps the whole 10-cube run near 17 s on this machine,
+//     well inside the 60 s wall with room for a harder final set and a
+//     slower server. Node budgets (never the clock) keep runs deterministic.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -62,23 +78,31 @@ function applyMove(state, m) {
 }
 function fromFacelets(s) {
   if (typeof s !== 'string' || !/^[URFDLB]{54}$/.test(s)) return null;
-  for (let i = 0; i < 6; i++) if (s[9 * i + 4] !== FACES[i]) return null;
+  // Centres may be permuted (a whole-cube rotation): the colour at a face
+  // position plays that face's role. Map every colour through the centres.
+  const cmap = {};
+  for (let i = 0; i < 6; i++) {
+    const c = s[9 * i + 4];
+    if (cmap[c] !== undefined) return null;
+    cmap[c] = FACES[i];
+  }
+  const col = (i) => cmap[s[i]];
   const cp = new Array(8); const co = new Array(8);
   const ep = new Array(12); const eo = new Array(12);
   const seenC = new Set(); const seenE = new Set();
   for (let i = 0; i < 8; i++) {
     let ori = 0;
-    while (ori < 3 && s[CORNER_FACELET[i][ori]] !== 'U' && s[CORNER_FACELET[i][ori]] !== 'D') ori++;
+    while (ori < 3 && col(CORNER_FACELET[i][ori]) !== 'U' && col(CORNER_FACELET[i][ori]) !== 'D') ori++;
     if (ori === 3) return null;
-    const a = s[CORNER_FACELET[i][ori]];
-    const b = s[CORNER_FACELET[i][(ori + 1) % 3]];
-    const c = s[CORNER_FACELET[i][(ori + 2) % 3]];
+    const a = col(CORNER_FACELET[i][ori]);
+    const b = col(CORNER_FACELET[i][(ori + 1) % 3]);
+    const c = col(CORNER_FACELET[i][(ori + 2) % 3]);
     const j = CORNER_COLOR.findIndex((cc) => cc[0] === a && cc[1] === b && cc[2] === c);
     if (j < 0 || seenC.has(j)) return null;
     seenC.add(j); cp[i] = j; co[i] = ori;
   }
   for (let i = 0; i < 12; i++) {
-    const a = s[EDGE_FACELET[i][0]]; const b = s[EDGE_FACELET[i][1]];
+    const a = col(EDGE_FACELET[i][0]); const b = col(EDGE_FACELET[i][1]);
     let j = EDGE_COLOR.findIndex((ec) => ec[0] === a && ec[1] === b);
     let o = 0;
     if (j < 0) { j = EDGE_COLOR.findIndex((ec) => ec[0] === b && ec[1] === a); o = 1; }
@@ -88,6 +112,59 @@ function fromFacelets(s) {
   return [cp, co, ep, eo];
 }
 const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
+
+// ---------- whole-cube rotations (for solving on 3 axes) ----------
+// permZ / permX: facelet index permutations that rotate the cube so the
+// R/L (resp. F/B) axis becomes the U/D axis. Derived from a 3D model of
+// sticker positions + normals; verified bijections with exact round-trips.
+// backZ / backX: a move on face g of the rotated cube is a move on face
+// back[g] of the original cube.
+const permZ = [11,14,17,10,13,16,9,12,15,29,32,35,28,31,34,27,30,33,20,23,26,19,22,25,18,21,24,38,41,44,37,40,43,36,39,42,2,5,8,1,4,7,0,3,6,51,48,45,52,49,46,53,50,47];
+const permX = [18,19,20,21,22,23,24,25,26,15,12,9,16,13,10,17,14,11,27,28,29,30,31,32,33,34,35,53,52,51,50,49,48,47,46,45,38,41,44,37,40,43,36,39,42,8,7,6,5,4,3,2,1,0];
+const backZ = ['R', 'D', 'F', 'L', 'U', 'B']; // indexed by rotated face 0..5 (U,R,F,D,L,B)
+const backX = ['F', 'R', 'D', 'B', 'L', 'U'];
+const AXES = [
+  { perm: null, back: null },
+  { perm: permZ, back: backZ },
+  { perm: permX, back: backX },
+];
+
+// state -> facelet string (inverse of fromFacelets)
+function toFacelets(st) {
+  const [cp, co, ep, eo] = st;
+  const s = new Array(54);
+  for (let i = 0; i < 6; i++) s[9 * i + 4] = FACES[i];
+  for (let i = 0; i < 8; i++) {
+    const cc = CORNER_COLOR[cp[i]];
+    for (let k = 0; k < 3; k++) s[CORNER_FACELET[i][(co[i] + k) % 3]] = cc[k];
+  }
+  for (let i = 0; i < 12; i++) {
+    const ec = EDGE_COLOR[ep[i]];
+    s[EDGE_FACELET[i][0]] = eo[i] === 0 ? ec[0] : ec[1];
+    s[EDGE_FACELET[i][1]] = eo[i] === 0 ? ec[1] : ec[0];
+  }
+  return s.join('');
+}
+// facelet string of the inverse cube (same optimal length, different search landscape)
+function inverseString(text) {
+  const st = fromFacelets(text);
+  if (st === null) return null;
+  const [cp, co, ep, eo] = st;
+  const cpI = new Array(8), coI = new Array(8), epI = new Array(12), eoI = new Array(12);
+  for (let i = 0; i < 8; i++) { cpI[cp[i]] = i; coI[cp[i]] = (3 - co[i]) % 3; }
+  for (let i = 0; i < 12; i++) { epI[ep[i]] = i; eoI[ep[i]] = eo[i]; }
+  return toFacelets([cpI, coI, epI, eoI]);
+}
+// invert a move list: reverse order, invert each move (quarter <-> counter, half stays)
+function invertMoves(moves) {
+  const out = new Array(moves.length);
+  for (let i = 0; i < moves.length; i++) {
+    const m = moves[moves.length - 1 - i];
+    const p = m % 3;
+    out[i] = (m - p) + (p === 0 ? 2 : p === 1 ? 1 : 0);
+  }
+  return out;
+}
 
 // ---------- coordinates ----------
 const FACT = [1, 1, 2, 6, 24, 120, 720, 5040, 40320];
@@ -162,6 +239,7 @@ const OPP = [3, 4, 5, 0, 1, 2]; // opposite face of each face
 
 let twistMove, flipMove, sliceMove, cpMove, epMove, spMove;
 let twistPrun, flipPrun, slicePrun, cpPrun, epPrun, spPrun, twistFlipPrun;
+let cpSpPrun, epSpPrun, sliceTwistPrun, sliceFlipPrun;
 
 function buildTables() {
   // --- phase 1 move tables: twist (2187), flip (2048), slice (495) x 18 moves.
@@ -319,6 +397,83 @@ function buildTables() {
     }
     return dist;
   })();
+  // --- combined phase-2 tables: BFS distance of (corner perm, slice perm)
+  //     and (UD-edge perm, slice perm) to (0, 0) over the 10 phase-2 moves.
+  //     Much stronger than the separate tables (exact for the pair).
+  cpSpPrun = (() => {
+    const N = 40320 * 24;
+    const dist = new Int8Array(N).fill(-1);
+    const queue = new Int32Array(N);
+    let head = 0; let tail = 0;
+    dist[0] = 0; queue[tail++] = 0;
+    while (head < tail) {
+      const cur = queue[head++];
+      const d = dist[cur];
+      const cp = (cur / 24) | 0; const sp = cur - cp * 24;
+      const cb = cp * 10; const sb = sp * 10;
+      for (let k = 0; k < 10; k++) {
+        const nxt = cpMove[cb + k] * 24 + spMove[sb + k];
+        if (dist[nxt] < 0) { dist[nxt] = d + 1; queue[tail++] = nxt; }
+      }
+    }
+    return dist;
+  })();
+  epSpPrun = (() => {
+    const N = 40320 * 24;
+    const dist = new Int8Array(N).fill(-1);
+    const queue = new Int32Array(N);
+    let head = 0; let tail = 0;
+    dist[0] = 0; queue[tail++] = 0;
+    while (head < tail) {
+      const cur = queue[head++];
+      const d = dist[cur];
+      const ep = (cur / 24) | 0; const sp = cur - ep * 24;
+      const eb = ep * 10; const sb = sp * 10;
+      for (let k = 0; k < 10; k++) {
+        const nxt = epMove[eb + k] * 24 + spMove[sb + k];
+        if (dist[nxt] < 0) { dist[nxt] = d + 1; queue[tail++] = nxt; }
+      }
+    }
+    return dist;
+  })();
+  // --- combined phase-1 tables: BFS distance of (slice, twist) and
+  //     (slice, flip) to (0, 0) over the 18 moves.
+  sliceTwistPrun = (() => {
+    const N = 495 * 2187;
+    const dist = new Int8Array(N).fill(-1);
+    const queue = new Int32Array(N);
+    let head = 0; let tail = 0;
+    dist[0] = 0; queue[tail++] = 0;
+    while (head < tail) {
+      const cur = queue[head++];
+      const d = dist[cur];
+      const sl = (cur / 2187) | 0; const tw = cur - sl * 2187;
+      const sb = sl * 18; const tb = tw * 18;
+      for (let m = 0; m < 18; m++) {
+        const nxt = sliceMove[sb + m] * 2187 + twistMove[tb + m];
+        if (dist[nxt] < 0) { dist[nxt] = d + 1; queue[tail++] = nxt; }
+      }
+    }
+    return dist;
+  })();
+  sliceFlipPrun = (() => {
+    const N = 495 * 2048;
+    const dist = new Int8Array(N).fill(-1);
+    const queue = new Int32Array(N);
+    let head = 0; let tail = 0;
+    dist[0] = 0; queue[tail++] = 0;
+    while (head < tail) {
+      const cur = queue[head++];
+      const d = dist[cur];
+      const sl = (cur / 2048) | 0; const fl = cur - sl * 2048;
+      const sb = sl * 18; const fb = fl * 18;
+      for (let m = 0; m < 18; m++) {
+        const nxt = sliceMove[sb + m] * 2048 + flipMove[fb + m];
+        if (dist[nxt] < 0) { dist[nxt] = d + 1; queue[tail++] = nxt; }
+      }
+    }
+    return dist;
+  })();
 }
 
 function bfsPrun(moveTable, size, nMoves) {
@@ -375,9 +530,11 @@ function enumPhase1(t0, f0, s0, maxDepth, maxCount, onSolution) {
   return found;
 }
 function dfs1(t, f, s, depth, limit, lastFace, seq, onSolution, remaining) {
-  countNode();
-  if (budget.exhausted || budget.attemptDone) return 0;
-  const h = Math.max(twistFlipPrun[t * 2048 + f], slicePrun[s]);
+  if (++budget.nodes >= budget.limit) { budget.exhausted = true; return 0; }
+  const a = twistFlipPrun[(t << 11) + f];
+  const b = sliceTwistPrun[s * 2187 + t];
+  const c = sliceFlipPrun[(s << 11) + f];
+  const h = a > b ? (a > c ? a : c) : (b > c ? b : c);
   if (h === 0) {
     // A solution of this length was already reported at its own (smaller)
     // limit; only report it here when it first appears, at depth == limit.
@@ -391,6 +548,7 @@ function dfs1(t, f, s, depth, limit, lastFace, seq, onSolution, remaining) {
   }
   if (depth + h > limit || depth === limit) return 0;
   let count = 0;
+  const tb = t * 18, fb = f * 18, sb = s * 18;
   for (let face = 0; face < 6; face++) {
     if (face === lastFace) continue;
     if (lastFace >= 0 && face === OPP[lastFace] && face < lastFace) continue;
@@ -398,10 +556,10 @@ function dfs1(t, f, s, depth, limit, lastFace, seq, onSolution, remaining) {
       const m = face * 3 + p;
       seq[depth] = m;
       count += dfs1(
-        twistMove[t * 18 + m], flipMove[f * 18 + m], sliceMove[s * 18 + m],
+        twistMove[tb + m], flipMove[fb + m], sliceMove[sb + m],
         depth + 1, limit, face, seq, onSolution, remaining - count,
       );
-      if (count >= remaining || budget.exhausted || budget.attemptDone) return count;
+      if (count >= remaining || budget.exhausted) return count;
     }
   }
   return count;
@@ -421,19 +579,25 @@ function searchPhase2(cp0, ep0, sp0, maxDepth, cap) {
   endAttempt();
   return out;
 }
+const P2FACE = P2.map((m) => (m / 3) | 0);
 function dfs2(cp, ep, sp, depth, limit, lastFace, seq) {
-  countNode();
+  budget.nodes++;
+  if (++budget.attemptNodes >= budget.attemptLimit) budget.attemptDone = true;
+  if (budget.nodes >= budget.limit) budget.exhausted = true;
   if (budget.exhausted || budget.attemptDone) return null;
-  const h = Math.max(cpPrun[cp], epPrun[ep], spPrun[sp]);
+  const ha = cpSpPrun[cp * 24 + sp];
+  const hb = epSpPrun[ep * 24 + sp];
+  const h = ha > hb ? ha : hb;
   if (h === 0) return seq.slice(0, depth);
   if (depth + h > limit || depth === limit) return null;
+  const cb = cp * 10, eb = ep * 10, sb = sp * 10;
   for (let k = 0; k < 10; k++) {
-    const face = (P2[k] / 3) | 0;
+    const face = P2FACE[k];
     if (lastFace >= 0 && face === lastFace) continue;
     if (lastFace >= 0 && face === OPP[lastFace] && face < lastFace) continue;
     seq[depth] = k;
     const r = dfs2(
-      cpMove[cp * 10 + k], epMove[ep * 10 + k], spMove[sp * 10 + k],
+      cpMove[cb + k], epMove[eb + k], spMove[sb + k],
       depth + 1, limit, face, seq,
     );
     if (r !== null) return r;
@@ -443,7 +607,8 @@ function dfs2(cp, ep, sp, depth, limit, lastFace, seq) {
 }
 
 // Solve one cube. Returns the move list (18-move numbers) or null.
-function solveCube(state) {
+// `limitLen`: only accept a solution shorter than this (cross-draw incumbent).
+function solveCube(state, limitLen = 99) {
   const [cp, co, ep, eo] = state;
   const t0 = twistIdx(co);
   const f0 = flipIdx(eo);
@@ -456,13 +621,13 @@ function solveCube(state) {
   const sp0 = permIdx(spArr);
 
   let best = null;
-  let bestLen = 99;
+  let bestLen = limitLen;
   // Enumerate phase-1 solutions (shortest first); for each G1 state, try
   // phase 2 only when it can still beat the best total so far. The first
   // attempt gets a generous node cap (no incumbent yet); later attempts a
   // smaller one, since a state whose phase-2 search runs long is rarely
   // the one that wins.
-  enumPhase1(t0, f0, s0, 13, 1200, (moves1, d1, g1) => {
+  enumPhase1(t0, f0, s0, 12, 3000, (moves1, d1, g1) => {
     if (budget.exhausted) return;
     // Recompute the G1 state's phase-2 coordinates by replaying moves1.
     let st = state;
@@ -472,9 +637,11 @@ function solveCube(state) {
     const gspArr = [0, 0, 0, 0];
     for (let i = 0; i < 4; i++) gspArr[i] = st[2][8 + i] - 8;
     const gsp = permIdx(gspArr);
-    const h2 = Math.max(cpPrun[gcp], epPrun[gep], spPrun[gsp]);
+    const ha2 = cpSpPrun[gcp * 24 + gsp];
+    const hb2 = epSpPrun[gep * 24 + gsp];
+    const h2 = ha2 > hb2 ? ha2 : hb2;
     if (best !== null && d1 + h2 >= bestLen) return; // cannot beat the incumbent
-    const cap = best === null ? 1500000 : 800000;
+    const cap = best === null ? 3000000 : 1500000;
     const maxD2 = (best === null ? 24 : bestLen) - d1 - 1;
     const p2 = searchPhase2(gcp, gep, gsp, maxD2, cap);
     if (p2 !== null) {
@@ -490,22 +657,54 @@ const IN = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const DEBUG = !!process.env.RUBIK_DEBUG;
 
+// Node budget per cube per draw (6 draws: 3 axes x {forward, inverse}).
+// 6,000,000 nodes is a safety cap, not a target: at 3000 candidates most
+// draws finish well under it. Budgets are node counts, never wall-clock,
+// so the two grading executions produce byte-identical output.
+const DRAW_BUDGET = 6000000;
+// Draw order: best single draw first (inverse axis 0), then forward axis 0,
+// then the other axes, so a good incumbent is established early.
+const DRAWS = [
+  { ax: 0, inv: true }, { ax: 0, inv: false },
+  { ax: 1, inv: true }, { ax: 1, inv: false },
+  { ax: 2, inv: true }, { ax: 2, inv: false },
+];
 function main() {
   buildTables();
-  if (DEBUG) console.error(`tables built, budget=${budget.limit}`);
+  if (DEBUG) console.error(`tables built, draw budget=${DRAW_BUDGET}`);
   const ids = readdirSync(IN).sort();
   for (const id of ids) {
-    budget.nodes = 0;
-    budget.exhausted = false;
     const text = readFileSync(join(IN, id, 'cube.txt'), 'utf8').trim();
-    const state = fromFacelets(text);
-    if (state === null) throw new Error(`${id}/cube.txt names no cube`);
-    const moves = solveCube(state);
-    if (DEBUG) console.error(`${id}: ${moves === null ? 'NONE' : moves.length + ' moves'} nodes=${budget.nodes}`);
+    const invText = inverseString(text);
+    if (invText === null) throw new Error(`${id}: inverse failed`);
+    let best = null;
+    let bestLen = 99;
+    const perDraw = [];
+    for (const { ax, inv } of DRAWS) {
+      const { perm, back } = AXES[ax];
+      const src = inv ? invText : text;
+      const rt = perm === null ? src : perm.map((i) => src[i]).join('');
+      const state = fromFacelets(rt);
+      if (state === null) throw new Error(`${id}/cube.txt names no cube (draw ax=${ax} inv=${inv})`);
+      budget.nodes = 0;
+      budget.exhausted = false;
+      budget.limit = DRAW_BUDGET;
+      const moves = solveCube(state, bestLen);
+      if (moves !== null && moves.length < bestLen) {
+        bestLen = moves.length;
+        let m = back === null
+          ? moves
+          : moves.map((mm) => FACES.indexOf(back[(mm / 3) | 0]) * 3 + (mm % 3));
+        if (inv) m = invertMoves(m);
+        best = m;
+      }
+      perDraw.push(moves === null ? '-' : String(moves.length));
+    }
+    if (DEBUG) console.error(`${id}: ${best === null ? 'NONE' : bestLen + ' moves'} draws=[${perDraw.join(' ')}]`);
     mkdirSync(join(OUT, id), { recursive: true });
     writeFileSync(
       join(OUT, id, 'solution.txt'),
-      (moves === null ? [] : moves.map(moveName)).join(' ') + '\n',
+      (best === null ? [] : best.map(moveName)).join(' ') + '\n',
     );
   }
 }
