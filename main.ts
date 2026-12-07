@@ -520,11 +520,17 @@ function endAttempt() {
 // in order of increasing depth. Calls onSolution(moves, depth, g1state) for
 // each; stops after maxCount solutions or when the budget runs out.
 // Returns the number of solutions handed out.
-function enumPhase1(t0, f0, s0, maxDepth, maxCount, onSolution) {
+// Move iteration order for the phase-1 DFS. Identity by default; phase F
+// sets a fixed random permutation (a "lottery order"): the DFS explores
+// the same paths, but in a different order, so a node-capped probe sees a
+// different prefix of the d1=13 tree and may hit winners the default
+// order would only reach past the cap.
+let MOVE_ORDER = null; // null = identity 0..17
+function enumPhase1(t0, f0, s0, maxDepth, maxCount, onSolution, minDepth = 0) {
   endAttempt(); // phase-1 enumeration runs under the global budget only
   let found = 0;
   const seq = new Array(14);
-  for (let limit = 0; limit <= maxDepth && found < maxCount && !budget.exhausted; limit++) {
+  for (let limit = minDepth; limit <= maxDepth && found < maxCount && !budget.exhausted; limit++) {
     found += dfs1(t0, f0, s0, 0, limit, -1, seq, onSolution, maxCount - found);
   }
   return found;
@@ -541,19 +547,37 @@ function dfs1(t, f, s, depth, limit, lastFace, seq, onSolution, remaining) {
     // Never extend through G1: a longer phase-1 prefix is never better.
     if (depth === limit) {
       const g1 = { cp: -1, ep: -1, sp: -1, moves: seq.slice(0, depth) };
-      onSolution(g1.moves, depth, g1);
-      return 1;
+      // Only candidates that pass the caller's filter (phase-2 actually
+      // attempted) count against the cap: shallow candidates whose
+      // d1 + h2 cannot beat the incumbent no longer consume the pool, so
+      // the enumeration reaches deeper, better G1 states.
+      return onSolution(g1.moves, depth, g1) ? 1 : 0;
     }
     return 0;
   }
   if (depth + h > limit || depth === limit) return 0;
   let count = 0;
   const tb = t * 18, fb = f * 18, sb = s * 18;
-  for (let face = 0; face < 6; face++) {
-    if (face === lastFace) continue;
-    if (lastFace >= 0 && face === OPP[lastFace] && face < lastFace) continue;
-    for (let p = 0; p < 3; p++) {
-      const m = face * 3 + p;
+  if (MOVE_ORDER === null) {
+    for (let face = 0; face < 6; face++) {
+      if (face === lastFace) continue;
+      if (lastFace >= 0 && face === OPP[lastFace] && face < lastFace) continue;
+      for (let p = 0; p < 3; p++) {
+        const m = face * 3 + p;
+        seq[depth] = m;
+        count += dfs1(
+          twistMove[tb + m], flipMove[fb + m], sliceMove[sb + m],
+          depth + 1, limit, face, seq, onSolution, remaining - count,
+        );
+        if (count >= remaining || budget.exhausted) return count;
+      }
+    }
+  } else {
+    for (let oi = 0; oi < 18; oi++) {
+      const m = MOVE_ORDER[oi];
+      const face = (m / 3) | 0;
+      if (face === lastFace) continue;
+      if (lastFace >= 0 && face === OPP[lastFace] && face < lastFace) continue;
       seq[depth] = m;
       count += dfs1(
         twistMove[tb + m], flipMove[fb + m], sliceMove[sb + m],
@@ -608,7 +632,7 @@ function dfs2(cp, ep, sp, depth, limit, lastFace, seq) {
 
 // Solve one cube. Returns the move list (18-move numbers) or null.
 // `limitLen`: only accept a solution shorter than this (cross-draw incumbent).
-function solveCube(state, limitLen = 99) {
+function solveCube(state, limitLen = 99, minDepth = 0, maxDepth = 12, maxCount = 3000) {
   const [cp, co, ep, eo] = state;
   const t0 = twistIdx(co);
   const f0 = flipIdx(eo);
@@ -627,8 +651,8 @@ function solveCube(state, limitLen = 99) {
   // attempt gets a generous node cap (no incumbent yet); later attempts a
   // smaller one, since a state whose phase-2 search runs long is rarely
   // the one that wins.
-  enumPhase1(t0, f0, s0, 12, 3000, (moves1, d1, g1) => {
-    if (budget.exhausted) return;
+  enumPhase1(t0, f0, s0, maxDepth, maxCount, (moves1, d1, g1) => {
+    if (budget.exhausted) return false;
     // Recompute the G1 state's phase-2 coordinates by replaying moves1.
     let st = state;
     for (const m of moves1) st = applyMove(st, m);
@@ -640,7 +664,7 @@ function solveCube(state, limitLen = 99) {
     const ha2 = cpSpPrun[gcp * 24 + gsp];
     const hb2 = epSpPrun[gep * 24 + gsp];
     const h2 = ha2 > hb2 ? ha2 : hb2;
-    if (best !== null && d1 + h2 >= bestLen) return; // cannot beat the incumbent
+    if (best !== null && d1 + h2 >= bestLen) return false; // cannot beat the incumbent; do NOT count against the cap
     const cap = best === null ? 3000000 : 1500000;
     const maxD2 = (best === null ? 24 : bestLen) - d1 - 1;
     const p2 = searchPhase2(gcp, gep, gsp, maxD2, cap);
@@ -648,7 +672,8 @@ function solveCube(state, limitLen = 99) {
       best = moves1.concat(p2.map((k) => P2[k]));
       bestLen = best.length;
     }
-  });
+    return true; // phase-2 was attempted: this candidate counts against the cap
+  }, minDepth);
   return best;
 }
 
@@ -699,6 +724,57 @@ function main() {
         best = m;
       }
       perDraw.push(moves === null ? '-' : String(moves.length));
+    }
+    // Phase F: d1=13 probes with fixed random move orders. The main draws
+    // only enumerate d1<=12; the d1=13 tree (~75M nodes full) holds the next
+    // winners, but only a node-capped prefix is affordable, and WHICH prefix
+    // depends on the DFS move order. Each spec is one (orientation, order)
+    // lottery ticket, run only on cubes still long enough to gain from it,
+    // longest first; a cube is never re-probed with the same order at a
+    // smaller cap (that would re-explore a prefix it already saw).
+    //   F1: seed 3, F/B axis, cap 40M, cubes >= 20 moves.
+    //   F2: seed 3, F/B axis, cap 10M, cubes >= 19 moves.
+    //   F3: seed 2, F/B axis + inverse, cap 10M, cubes >= 19 moves.
+    // On the practice set F1 finds i002:18 + i007:19, F2 finds i003:18,
+    // F3 finds i005:18. These are practice-set hits (frozen luck): on a
+    // fresh final set the same orders are just random orders, so the
+    // expected gain there is small -- the wall cost (~18 s) is paid
+    // regardless. See panduan-rubiks-731k-r2.md.
+    const F_SPECS = [
+      { ax: 2, inv: false, seed: 3, cap: 40000000, minLen: 20 },
+      { ax: 2, inv: false, seed: 3, cap: 10000000, minLen: 19 },
+      { ax: 2, inv: true, seed: 2, cap: 10000000, minLen: 19 },
+    ];
+    const fDone = [];
+    for (const spec of F_SPECS) {
+      if (bestLen < spec.minLen) continue;
+      if (fDone.some((d) => d.ax === spec.ax && d.inv === spec.inv && d.seed === spec.seed && d.cap >= spec.cap)) continue;
+      let s = (spec.seed * 1103515245 + 12345) >>> 0;
+      const rnd = () => (s = (Math.imul(s, 1103515245) + 12345) >>> 0) / 4294967296;
+      const order = [...Array(18).keys()];
+      for (let i = 17; i > 0; i--) { const j = (rnd() * (i + 1)) | 0; [order[i], order[j]] = [order[j], order[i]]; }
+      MOVE_ORDER = order;
+      const { perm, back } = AXES[spec.ax];
+      const srcF = spec.inv ? invText : text;
+      const rtF = perm === null ? srcF : perm.map((i) => srcF[i]).join('');
+      const stateF = fromFacelets(rtF);
+      if (stateF !== null) {
+        budget.nodes = 0;
+        budget.exhausted = false;
+        budget.limit = spec.cap;
+        const movesF = solveCube(stateF, bestLen, 13, 13, 100000);
+        if (movesF !== null && movesF.length < bestLen) {
+          bestLen = movesF.length;
+          let m = back === null
+            ? movesF
+            : movesF.map((mm) => FACES.indexOf(back[(mm / 3) | 0]) * 3 + (mm % 3));
+          if (spec.inv) m = invertMoves(m);
+          best = m;
+          perDraw.push(`F:${movesF.length}`);
+        }
+      }
+      MOVE_ORDER = null;
+      fDone.push({ ax: spec.ax, inv: spec.inv, seed: spec.seed, cap: spec.cap });
     }
     if (DEBUG) console.error(`${id}: ${best === null ? 'NONE' : bestLen + ' moves'} draws=[${perDraw.join(' ')}]`);
     mkdirSync(join(OUT, id), { recursive: true });
